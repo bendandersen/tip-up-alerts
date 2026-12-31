@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Tip-Up Alerts</title>
+<style>
+  :root { --bg:#f3f6f8; --card:#fff; --ink:#10212b; --soft:#566873; --line:#d3dce1; --flag:#d9480f; --ok:#1c7c54; --bad:#b42318; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0d171d; --card:#17252d; --ink:#eaf1f4; --soft:#9fb1bb; --line:#2b3d47; --flag:#ff7a3d; --ok:#4cc38a; --bad:#ff8a7a; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:17px/1.45 -apple-system, system-ui, sans-serif; }
+  main { max-width:520px; margin:0 auto; padding:max(20px, env(safe-area-inset-top)) 16px 40px; }
+  h1 { font-size:22px; margin:0 0 12px; }
+  h2 { font-size:17px; margin:28px 0 8px; }
+  button { font:inherit; font-weight:600; min-height:48px; padding:10px 18px; border-radius:10px; border:1px solid var(--line); background:var(--card); color:var(--ink); }
+  button.main { background:var(--ink); color:var(--bg); border-color:var(--ink); }
+  .row { display:flex; flex-wrap:wrap; gap:10px; margin-top:14px; }
+  #link { font-weight:600; color:var(--soft); }
+  #link.ok { color:var(--ok); }
+  #link.bad { color:var(--bad); }
+  #note { color:var(--soft); margin:4px 0 0; }
+  #alarm { background:var(--flag); color:#1a0b03; border-radius:14px; padding:20px; margin-top:20px; }
+  #alarm strong { display:block; font-size:44px; line-height:1.1; margin-bottom:14px; }
+  #alarm button { width:100%; background:#1a0b03; color:#fff; border:0; }
+  ul { list-style:none; margin:0; padding:0; }
+  li { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:12px 0; border-bottom:1px solid var(--line); }
+  li small { display:block; color:var(--soft); font-size:15px; }
+  #empty { color:var(--soft); }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Tip-Up Alerts</h1>
+  <div id="link" role="status">Not connected</div>
+  <p id="note"></p>
+  <div class="row">
+    <button id="connect" class="main">Connect to hub</button>
+    <button id="test">Test the sound</button>
+  </div>
+
+  <section id="alarm" role="alert" hidden>
+    <strong id="alarmText"></strong>
+    <button id="quiet">Stop the sound</button>
+  </section>
+
+  <h2>Flags up</h2>
+  <p id="empty">None</p>
+  <ul id="up"></ul>
+
+  <h2>History</h2>
+  <ul id="history"></ul>
+</main>
+<script>
+'use strict';
+// Message layout and UUIDs match firmware/TipUp_Hub/phone.h.
+const SERVICE = 'cba47eaf-ea2d-44a8-b0ec-cfed84b1a975';
+const EVENTS  = '830274d3-97cd-4755-865f-e65c3f479b70';
+const COMMAND = '3ac7e002-0604-48e7-b461-b5713058b595';
+const TRIP = 1, CLEARED = 2, SYNC = 1, CONFIRM = 2;
+const REPEAT_MS = 10000, RETRY_MS = 3000, HISTORY = 100;
+
+const $ = id => document.getElementById(id);
+const saved = JSON.parse(localStorage.getItem('tipups') || 'null') || { start: 0, id: 0, events: [] };
+const save = () => localStorage.setItem('tipups', JSON.stringify(saved));
+
+let device = null, commands = null, ringing = [], repeat = null, audio = null, wakeLock = null;
+
+// ---- Sound and screen ----
+function beep(times, hz) {
+  if (!audio) return;
+  audio.resume();
+  for (let i = 0; i < times; i++) {
+    const t = audio.currentTime + i * 0.35;
+    const osc = audio.createOscillator(), gain = audio.createGain();
+    osc.type = 'square';
+    osc.frequency.value = hz;
+    gain.gain.setValueAtTime(0.4, t);
+    gain.gain.setValueAtTime(0, t + 0.2);
+    osc.connect(gain).connect(audio.destination);
+    osc.start(t);
+    osc.stop(t + 0.2);
+  }
+}
+
+// iPhone only allows sound that was started by a tap.
+function unlockSound() {
+  audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+  audio.resume();
+}
+
+async function keepScreenOn() {
+  if (!device || !navigator.wakeLock || document.visibilityState !== 'visible') return;
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch { wakeLock = null; }
+  showNote();
+}
+document.addEventListener('visibilitychange', keepScreenOn);
+
+function ring(tipup) {
+  if (!ringing.includes(tipup)) ringing.push(tipup);
+  beep(3, 1800);
+  clearInterval(repeat);
+  repeat = setInterval(() => beep(3, 1800), REPEAT_MS);
+  if ('Notification' in window && Notification.permission === 'granted') {
+    try { new Notification(`Tip-up ${tipup} is up`); } catch { /* not offered in this browser */ }
+  }
+}
+
+function quiet() {
+  ringing = [];
+  clearInterval(repeat);
+  draw();
+}
+
+// ---- Hub ----
+function command(type, start, id) {
+  const v = new DataView(new ArrayBuffer(7));
+  v.setUint8(0, type);
+  v.setUint16(1, start, true);
+  v.setUint32(3, id, true);
+  return commands.writeValueWithResponse ? commands.writeValueWithResponse(v.buffer) : commands.writeValue(v.buffer);
+}
+
+function onEvent(e) {
+  const v = e.target.value;
+  if (v.byteLength < 12) return;
+  const type = v.getUint8(0), tipup = v.getUint8(1), start = v.getUint16(2, true);
+  const id = v.getUint32(4, true), age = v.getUint32(8, true);
+  const at = Date.now() - age * 1000;
+
+  if (start !== saved.start || id > saved.id) {
+    const expected = start === saved.start ? saved.id + 1 : 1;
+    if (id > expected) saved.events.unshift({ type: 0, missed: id - expected, at });
+    saved.events.unshift({ type, tipup, at });
+    saved.events.length = Math.min(saved.events.length, HISTORY);
+    saved.start = start;
+    saved.id = id;
+    save();
+    if (type === TRIP) ring(tipup);
+    if (type === CLEARED) {
+      ringing = ringing.filter(n => n !== tipup);
+      if (!ringing.length) clearInterval(repeat);
+    }
+    draw();
+  }
+  // Repeats are confirmed too: the hub sends again when a confirm got lost.
+  command(CONFIRM, start, id).catch(() => {});
+}
+
+async function open() {
+  const server = await device.gatt.connect();
+  const service = await server.getPrimaryService(SERVICE);
+  const events = await service.getCharacteristic(EVENTS);
+  commands = await service.getCharacteristic(COMMAND);
+  events.oncharacteristicvaluechanged = onEvent;
+  await events.startNotifications();
+  await command(SYNC, saved.start, saved.id);
+  showLink('ok', 'Connected to the hub');
+}
+
+let reopening = false;
+async function reopen() {
+  if (reopening) return;
+  reopening = true;
+  showLink('bad', 'Hub out of reach. Trying again…');
+  beep(1, 500);
+  while (!device.gatt.connected) {
+    await new Promise(r => setTimeout(r, RETRY_MS));
+    try { await open(); } catch { device.gatt.disconnect(); }
+  }
+  reopening = false;
+}
+
+$('connect').onclick = async () => {
+  unlockSound();
+  if (!navigator.bluetooth) return showLink('bad', 'This browser has no Bluetooth. Open the page in Bluefy.');
+  if ('Notification' in window && Notification.permission === 'default') {
+    try { Notification.requestPermission(); } catch { /* sound still works */ }
+  }
+  try {
+    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
+    device.addEventListener('gattserverdisconnected', reopen);
+    showLink('', 'Connecting…');
+    await open();
+    $('connect').hidden = true;
+    keepScreenOn();
+  } catch (e) {
+    showLink('bad', `Could not connect: ${e.message || e}`);
+  }
+};
+$('test').onclick = () => { unlockSound(); beep(3, 1800); };
+$('quiet').onclick = quiet;
+
+// ---- Page ----
+function showLink(state, text) { $('link').className = state; $('link').textContent = text; }
+
+function showNote() {
+  $('note').textContent = wakeLock && !wakeLock.released
+    ? 'Keep this page open. It stops the phone from locking itself.'
+    : 'Keep this page open and the phone unlocked.';
+}
+
+const time = at => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+
+function item(title, detail) {
+  const li = document.createElement('li'), div = document.createElement('div'), small = document.createElement('small');
+  div.textContent = title;
+  small.textContent = detail;
+  div.append(small);
+  li.append(div);
+  return li;
+}
+
+function draw() {
+  $('alarm').hidden = !ringing.length;
+  $('alarmText').textContent = ringing.length > 1 ? `Tip-ups ${ringing.join(', ')}` : `Tip-up ${ringing[0]}`;
+
+  // The latest event for each tip-up says whether its flag is up.
+  const latest = new Map();
+  for (const e of saved.events) if (e.type && !latest.has(e.tipup)) latest.set(e.tipup, e);
+  const up = [...latest.values()].filter(e => e.type === TRIP);
+  $('empty').hidden = up.length > 0;
+  $('up').replaceChildren(...up.map(e => {
+    const li = item(`Tip-up ${e.tipup}`, `Went up at ${time(e.at)}`);
+    const done = document.createElement('button');
+    done.textContent = 'Reset';
+    done.setAttribute('aria-label', `Mark tip-up ${e.tipup} as reset`);
+    done.onclick = () => {
+      saved.events.unshift({ type: CLEARED, tipup: e.tipup, at: Date.now() });
+      save();
+      ringing = ringing.filter(n => n !== e.tipup);
+      if (!ringing.length) clearInterval(repeat);
+      draw();
+    };
+    li.append(done);
+    return li;
+  }));
+  $('history').replaceChildren(...saved.events.map(e =>
+    e.type === 0 ? item(`${e.missed} older alerts were missed`, time(e.at))
+                 : item(`Tip-up ${e.tipup} ${e.type === TRIP ? 'went up' : 'reset'}`, time(e.at))));
+}
+
+draw();
+</script>
+</body>
+</html>
