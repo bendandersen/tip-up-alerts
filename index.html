@@ -20,7 +20,10 @@
   #link { font-weight:600; color:var(--soft); }
   #link.ok { color:var(--ok); }
   #link.bad { color:var(--bad); }
-  #note { color:var(--soft); margin:4px 0 0; }
+  .soft { color:var(--soft); margin:4px 0 0; }
+  details { margin-top:28px; }
+  summary { padding:12px 0; font-weight:600; }
+  pre { white-space:pre-wrap; font-size:13px; margin:0; }
   #alarm { background:var(--flag); color:#1a0b03; border-radius:14px; padding:20px; margin-top:20px; }
   #alarm strong { display:block; font-size:44px; line-height:1.1; margin-bottom:14px; }
   #alarm button { width:100%; background:#1a0b03; color:#fff; border:0; }
@@ -35,11 +38,14 @@
 <main>
   <h1>Tip-Up Alerts</h1>
   <div id="link" role="status">Not connected</div>
-  <p id="note"></p>
+  <p id="answered" class="soft"></p>
+  <p id="note" class="soft"></p>
   <div class="row">
     <button id="connect" class="main">Connect to hub</button>
     <button id="test">Test the sound</button>
   </div>
+
+  <p id="sound" class="soft" role="status"></p>
 
   <section id="alarm" role="alert" hidden>
     <strong id="alarmText"></strong>
@@ -52,6 +58,11 @@
 
   <h2>History</h2>
   <ul id="history"></ul>
+
+  <details>
+    <summary>Details for troubleshooting</summary>
+    <pre id="log"></pre>
+  </details>
 </main>
 <script>
 'use strict';
@@ -60,35 +71,60 @@ const SERVICE = 'cba47eaf-ea2d-44a8-b0ec-cfed84b1a975';
 const EVENTS  = '830274d3-97cd-4755-865f-e65c3f479b70';
 const COMMAND = '3ac7e002-0604-48e7-b461-b5713058b595';
 const TRIP = 1, CLEARED = 2, SYNC = 1, CONFIRM = 2;
-const REPEAT_MS = 10000, RETRY_MS = 3000, HISTORY = 100;
+const REPEAT_MS = 10000, RETRY_MS = 3000, CHECK_MS = 5000, STEP_MS = 15000, HISTORY = 100;
 
 const $ = id => document.getElementById(id);
 const saved = JSON.parse(localStorage.getItem('tipups') || 'null') || { start: 0, id: 0, events: [] };
 const save = () => localStorage.setItem('tipups', JSON.stringify(saved));
 
-let device = null, commands = null, ringing = [], repeat = null, audio = null, wakeLock = null;
+let device = null, events = null, commands = null, canRead = true, ringing = [], repeat = null, wakeLock = null;
 
-// ---- Sound and screen ----
-function beep(times, hz) {
-  if (!audio) return;
-  audio.resume();
-  for (let i = 0; i < times; i++) {
-    const t = audio.currentTime + i * 0.35;
-    const osc = audio.createOscillator(), gain = audio.createGain();
-    osc.type = 'square';
-    osc.frequency.value = hz;
-    gain.gain.setValueAtTime(0.4, t);
-    gain.gain.setValueAtTime(0, t + 0.2);
-    osc.connect(gain).connect(audio.destination);
-    osc.start(t);
-    osc.stop(t + 0.2);
-  }
+// Bluefy reports some errors as a bare number.
+const reason = e => (e && e.message) || String(e);
+
+const lines = [];
+function log(text) {
+  lines.unshift(`${new Date().toLocaleTimeString()}  ${text}`);
+  lines.length = Math.min(lines.length, 40);
+  $('log').textContent = lines.join('\n');
 }
 
-// iPhone only allows sound that was started by a tap.
-function unlockSound() {
-  audio = audio || new (window.AudioContext || window.webkitAudioContext)();
-  audio.resume();
+// ---- Sound and screen ----
+// The silent switch mutes Web Audio, so the beeps are WAV files played as media.
+if (navigator.audioSession) { try { navigator.audioSession.type = 'playback'; } catch { /* older iOS */ } }
+
+function wav(times, hz) {
+  const rate = 16000, slot = Math.round(rate * 0.35), on = Math.round(rate * 0.2), n = slot * times;
+  const v = new DataView(new ArrayBuffer(44 + n * 2));
+  const text = (at, t) => [...t].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0)));
+  text(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); text(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  text(36, 'data'); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) {
+    if (i % slot < on) v.setInt16(44 + i * 2, Math.floor(i * hz * 2 / rate) % 2 ? 26000 : -26000, true);
+  }
+  return URL.createObjectURL(new Blob([v.buffer], { type: 'audio/wav' }));
+}
+
+const ALERT = wav(3, 1800), LOST = wav(1, 500), SILENCE = wav(1, 0);
+const player = new Audio();  // one player, because iPhone unlocks each one with a tap
+player.setAttribute('playsinline', '');
+
+async function play(sound) {
+  if (player.src !== sound) player.src = sound;
+  try {
+    player.currentTime = 0;
+    await player.play();
+    $('sound').textContent = '';
+    return true;
+  } catch (e) {
+    if (e.name === 'AbortError') return true;  // a newer sound took over
+    $('sound').textContent = 'The phone blocked the sound. Tap "Test the sound" to allow it.';
+    log(`Sound blocked: ${reason(e)}`);
+    return false;
+  }
 }
 
 async function keepScreenOn() {
@@ -100,9 +136,9 @@ document.addEventListener('visibilitychange', keepScreenOn);
 
 function ring(tipup) {
   if (!ringing.includes(tipup)) ringing.push(tipup);
-  beep(3, 1800);
+  play(ALERT);
   clearInterval(repeat);
-  repeat = setInterval(() => beep(3, 1800), REPEAT_MS);
+  repeat = setInterval(() => play(ALERT), REPEAT_MS);
   if ('Notification' in window && Notification.permission === 'granted') {
     try { new Notification(`Tip-up ${tipup} is up`); } catch { /* not offered in this browser */ }
   }
@@ -115,22 +151,38 @@ function quiet() {
 }
 
 // ---- Hub ----
+// Bluetooth allows one request at a time, so each waits for the one before it.
+let last = Promise.resolve();
+function inTurn(request) {
+  const mine = last.then(request);
+  last = Promise.race([mine, new Promise(r => setTimeout(r, STEP_MS))]).catch(() => {});
+  return mine;
+}
+
 function command(type, start, id) {
   const v = new DataView(new ArrayBuffer(7));
   v.setUint8(0, type);
   v.setUint16(1, start, true);
   v.setUint32(3, id, true);
-  return commands.writeValueWithResponse ? commands.writeValueWithResponse(v.buffer) : commands.writeValue(v.buffer);
+  return inTurn(() => commands.writeValueWithResponse ? commands.writeValueWithResponse(v.buffer) : commands.writeValue(v.buffer));
 }
 
 function onEvent(e) {
-  const v = e.target.value;
-  if (v.byteLength < 12) return;
+  const v = (e.target && e.target.value) || events.value;
+  if (!v || v.byteLength < 12) return log('Alert arrived without data');
+  receive(v);
+}
+
+// True unless this page already has the event.
+const isNew = v => v.getUint16(2, true) !== saved.start || v.getUint32(4, true) > saved.id;
+
+function receive(v) {
   const type = v.getUint8(0), tipup = v.getUint8(1), start = v.getUint16(2, true);
   const id = v.getUint32(4, true), age = v.getUint32(8, true);
   const at = Date.now() - age * 1000;
 
-  if (start !== saved.start || id > saved.id) {
+  if (isNew(v)) {
+    log(`${type === TRIP ? 'Trip' : 'Clear'} from tip-up ${tipup}, event ${id}`);
     const expected = start === saved.start ? saved.id + 1 : 1;
     if (id > expected) saved.events.unshift({ type: 0, missed: id - expected, at });
     saved.events.unshift({ type, tipup, at });
@@ -146,51 +198,100 @@ function onEvent(e) {
     draw();
   }
   // Repeats are confirmed too: the hub sends again when a confirm got lost.
-  command(CONFIRM, start, id).catch(() => {});
+  command(CONFIRM, start, id).then(answered, e => log(`Confirm failed: ${reason(e)}`));
+}
+
+// Names the step that failed, and gives up on one that never finishes.
+function step(name, promise) {
+  return new Promise((done, fail) => {
+    const timer = setTimeout(() => fail(new Error(`${name}: no answer`)), STEP_MS);
+    promise.then(done, e => fail(new Error(`${name}: ${reason(e)}`))).finally(() => clearTimeout(timer));
+  });
 }
 
 async function open() {
-  const server = await device.gatt.connect();
-  const service = await server.getPrimaryService(SERVICE);
-  const events = await service.getCharacteristic(EVENTS);
-  commands = await service.getCharacteristic(COMMAND);
-  events.oncharacteristicvaluechanged = onEvent;
-  await events.startNotifications();
-  await command(SYNC, saved.start, saved.id);
+  const server = await step('Connect', device.gatt.connect());
+  const service = await step('Find the alert service', server.getPrimaryService(SERVICE));
+  events = await step('Find alerts', service.getCharacteristic(EVENTS));
+  commands = await step('Find commands', service.getCharacteristic(COMMAND));
+  events.addEventListener('characteristicvaluechanged', onEvent);
+  await step('Turn on alerts', events.startNotifications());
+  await step('Ask for missed alerts', command(SYNC, saved.start, saved.id));
   showLink('ok', 'Connected to the hub');
+  answered();
+  log('Connected');
 }
+
+function answered() {
+  $('answered').textContent = `Hub last answered at ${new Date().toLocaleTimeString()}`;
+}
+
+// Shows the hub is still there, and picks up an alert this browser was not told of.
+let checking = false;
+async function check() {
+  if (!device || !device.gatt.connected || reopening || checking || !commands) return;
+  checking = true;
+  try {
+    await step('Check', command(SYNC, saved.start, saved.id));
+    answered();
+    if (canRead) {
+      try {
+        const v = await step('Read', inTurn(() => events.readValue()));
+        if (v && v.byteLength >= 12 && isNew(v)) {
+          log('Alert found by checking, not announced');
+          receive(v);
+        }
+      } catch (e) {
+        canRead = false;  // older hub code
+        log(reason(e));
+      }
+    }
+  } catch (e) {
+    log(reason(e));
+    device.gatt.disconnect();
+    reopen();
+  }
+  checking = false;
+}
+setInterval(check, CHECK_MS);
 
 let reopening = false;
 async function reopen() {
   if (reopening) return;
   reopening = true;
   showLink('bad', 'Hub out of reach. Trying again…');
-  beep(1, 500);
+  log('Hub connection lost');
+  play(LOST);
   while (!device.gatt.connected) {
     await new Promise(r => setTimeout(r, RETRY_MS));
-    try { await open(); } catch { device.gatt.disconnect(); }
+    try { await open(); } catch (e) { log(reason(e)); device.gatt.disconnect(); }
   }
   reopening = false;
 }
 
 $('connect').onclick = async () => {
-  unlockSound();
+  play(SILENCE);
   if (!navigator.bluetooth) return showLink('bad', 'This browser has no Bluetooth. Open the page in Bluefy.');
   if ('Notification' in window && Notification.permission === 'default') {
     try { Notification.requestPermission(); } catch { /* sound still works */ }
   }
   try {
     device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
-    device.addEventListener('gattserverdisconnected', reopen);
     showLink('', 'Connecting…');
     await open();
+    device.addEventListener('gattserverdisconnected', reopen);
+    if (!device.gatt.connected) reopen();
     $('connect').hidden = true;
     keepScreenOn();
   } catch (e) {
-    showLink('bad', `Could not connect: ${e.message || e}`);
+    log(reason(e));
+    if (device) device.gatt.disconnect();
+    showLink('bad', `Could not connect. ${reason(e)}`);
   }
 };
-$('test').onclick = () => { unlockSound(); beep(3, 1800); };
+$('test').onclick = async () => {
+  if (await play(ALERT)) $('sound').textContent = 'Playing 3 beeps. If you hear nothing, turn the volume up.';
+};
 $('quiet').onclick = quiet;
 
 // ---- Page ----
@@ -242,6 +343,8 @@ function draw() {
                  : item(`Tip-up ${e.tipup} ${e.type === TRIP ? 'went up' : 'reset'}`, time(e.at))));
 }
 
+if (!navigator.bluetooth) showLink('bad', 'This browser has no Bluetooth. Open this page in Bluefy.');
+log(`Page opened. Bluetooth ${navigator.bluetooth ? 'available' : 'missing'}`);
 draw();
 </script>
 </body>
