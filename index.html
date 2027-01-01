@@ -71,7 +71,7 @@ const SERVICE = 'cba47eaf-ea2d-44a8-b0ec-cfed84b1a975';
 const EVENTS  = '830274d3-97cd-4755-865f-e65c3f479b70';
 const COMMAND = '3ac7e002-0604-48e7-b461-b5713058b595';
 const TRIP = 1, CLEARED = 2, SYNC = 1, CONFIRM = 2;
-const RETRY_MS = 3000, CHECK_MS = 5000, LOST_MS = 20000, STEADY_MS = 60000, STEP_MS = 15000, HISTORY = 100;
+const RETRY_MS = 3000, CHECK_MS = 5000, LOST_MS = 20000, STEADY_MS = 60000, STEP_MS = 15000, FRESH_S = 10, CATCH_UP_MS = 3000, HISTORY = 100;
 
 const $ = id => document.getElementById(id);
 const saved = JSON.parse(localStorage.getItem('tipups') || 'null') || { start: 0, id: 0, events: [] };
@@ -191,7 +191,9 @@ function receive(v) {
     saved.start = start;
     saved.id = id;
     save();
-    if (type === TRIP) ring(tipup);
+    if (type === TRIP && age <= FRESH_S) ring(tipup);
+    if (type === TRIP && age > FRESH_S) late.add(tipup);
+    if (late.size) ringAfterCatchUp();
     if (type === CLEARED) {
       ringing = ringing.filter(n => n !== tipup);
     }
@@ -199,6 +201,28 @@ function receive(v) {
   }
   // Repeats are confirmed too: the hub sends again when a confirm got lost.
   command(CONFIRM, start, id).then(answered, e => log(`Confirm failed: ${reason(e)}`));
+}
+
+// Older events arrive one by one after connecting. Wait for the last of them,
+// then ring only for flags that are still up.
+const late = new Set();  // tip-ups with an older trip, not rung yet
+let catchUp = null;
+function ringAfterCatchUp() {
+  clearTimeout(catchUp);
+  catchUp = setTimeout(() => {
+    catchUp = null;
+    const due = flagsUp().filter(e => late.has(e.tipup) && !ringing.includes(e.tipup));
+    late.clear();
+    due.forEach(e => ring(e.tipup));
+    draw();
+  }, CATCH_UP_MS);
+}
+
+// The latest event for each tip-up says whether its flag is up.
+function flagsUp() {
+  const latest = new Map();
+  for (const e of saved.events) if (e.type && !latest.has(e.tipup)) latest.set(e.tipup, e);
+  return [...latest.values()].filter(e => e.type === TRIP);
 }
 
 // Names the step that failed, and gives up on one that never finishes.
@@ -327,10 +351,7 @@ function draw() {
   $('alarm').hidden = !ringing.length;
   $('alarmText').textContent = ringing.length > 1 ? `Tip-ups ${ringing.join(', ')}` : `Tip-up ${ringing[0]}`;
 
-  // The latest event for each tip-up says whether its flag is up.
-  const latest = new Map();
-  for (const e of saved.events) if (e.type && !latest.has(e.tipup)) latest.set(e.tipup, e);
-  const up = [...latest.values()].filter(e => e.type === TRIP);
+  const up = flagsUp();
   $('empty').hidden = up.length > 0;
   $('up').replaceChildren(...up.map(e => {
     const li = item(`Tip-up ${e.tipup}`, `Went up at ${time(e.at)}`);
