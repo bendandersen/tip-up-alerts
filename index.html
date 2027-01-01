@@ -167,12 +167,16 @@ function command(type, start, id) {
 function onEvent(e) {
   const v = (e.target && e.target.value) || events.value;
   if (!v || v.byteLength < 12) return log('Alert arrived without data');
-  if (checking && !isNew(v)) return;  // reading also fires this event
+  if (eventKey(v) === confirmed) return;  // reading also fires this event, sometimes late
   receive(v);
 }
 
 // True unless this page already has the event.
 const isNew = v => v.getUint16(2, true) !== saved.start || v.getUint32(4, true) > saved.id;
+
+// The last event the hub took our confirmation for.
+let confirmed = '';
+const eventKey = v => `${v.getUint16(2, true)}:${v.getUint32(4, true)}`;
 
 function receive(v) {
   const type = v.getUint8(0), tipup = v.getUint8(1), start = v.getUint16(2, true);
@@ -200,7 +204,8 @@ function receive(v) {
     draw();
   }
   // Repeats are confirmed too: the hub sends again when a confirm got lost.
-  command(CONFIRM, start, id).then(answered, e => log(`Confirm failed: ${reason(e)}`));
+  const key = eventKey(v);
+  command(CONFIRM, start, id).then(() => { confirmed = key; answered(); }, e => log(`Confirm failed: ${reason(e)}`));
 }
 
 // Older events arrive one by one after connecting. Wait for the last of them,
