@@ -49,7 +49,7 @@
 
   <section id="alarm" role="alert" hidden>
     <strong id="alarmText"></strong>
-    <button id="quiet">Stop the sound</button>
+    <button id="quiet">Got it</button>
   </section>
 
   <h2>Flags up</h2>
@@ -71,13 +71,13 @@ const SERVICE = 'cba47eaf-ea2d-44a8-b0ec-cfed84b1a975';
 const EVENTS  = '830274d3-97cd-4755-865f-e65c3f479b70';
 const COMMAND = '3ac7e002-0604-48e7-b461-b5713058b595';
 const TRIP = 1, CLEARED = 2, SYNC = 1, CONFIRM = 2;
-const REPEAT_MS = 10000, RETRY_MS = 3000, CHECK_MS = 5000, STEP_MS = 15000, HISTORY = 100;
+const RETRY_MS = 3000, CHECK_MS = 5000, LOST_MS = 20000, STEADY_MS = 60000, STEP_MS = 15000, HISTORY = 100;
 
 const $ = id => document.getElementById(id);
 const saved = JSON.parse(localStorage.getItem('tipups') || 'null') || { start: 0, id: 0, events: [] };
 const save = () => localStorage.setItem('tipups', JSON.stringify(saved));
 
-let device = null, events = null, commands = null, canRead = true, ringing = [], repeat = null, wakeLock = null;
+let device = null, events = null, commands = null, canRead = true, ringing = [], wakeLock = null;
 
 // Bluefy reports some errors as a bare number.
 const reason = e => (e && e.message) || String(e);
@@ -137,8 +137,6 @@ document.addEventListener('visibilitychange', keepScreenOn);
 function ring(tipup) {
   if (!ringing.includes(tipup)) ringing.push(tipup);
   play(ALERT);
-  clearInterval(repeat);
-  repeat = setInterval(() => play(ALERT), REPEAT_MS);
   if ('Notification' in window && Notification.permission === 'granted') {
     try { new Notification(`Tip-up ${tipup} is up`); } catch { /* not offered in this browser */ }
   }
@@ -146,7 +144,6 @@ function ring(tipup) {
 
 function quiet() {
   ringing = [];
-  clearInterval(repeat);
   draw();
 }
 
@@ -170,6 +167,7 @@ function command(type, start, id) {
 function onEvent(e) {
   const v = (e.target && e.target.value) || events.value;
   if (!v || v.byteLength < 12) return log('Alert arrived without data');
+  if (checking && !isNew(v)) return;  // reading also fires this event
   receive(v);
 }
 
@@ -185,7 +183,10 @@ function receive(v) {
     log(`${type === TRIP ? 'Trip' : 'Clear'} from tip-up ${tipup}, event ${id}`);
     const expected = start === saved.start ? saved.id + 1 : 1;
     if (id > expected) saved.events.unshift({ type: 0, missed: id - expected, at });
-    saved.events.unshift({ type, tipup, at });
+    const before = saved.events.find(x => x.tipup === tipup);
+    // Already marked as reset on this page, so there is nothing to add.
+    const known = type === CLEARED && (!before || before.type === CLEARED);
+    if (!known) saved.events.unshift({ type, tipup, at });
     saved.events.length = Math.min(saved.events.length, HISTORY);
     saved.start = start;
     saved.id = id;
@@ -193,7 +194,6 @@ function receive(v) {
     if (type === TRIP) ring(tipup);
     if (type === CLEARED) {
       ringing = ringing.filter(n => n !== tipup);
-      if (!ringing.length) clearInterval(repeat);
     }
     draw();
   }
@@ -217,6 +217,7 @@ async function open() {
   events.addEventListener('characteristicvaluechanged', onEvent);
   await step('Turn on alerts', events.startNotifications());
   await step('Ask for missed alerts', command(SYNC, saved.start, saved.id));
+  connectedAt = Date.now();
   showLink('ok', 'Connected to the hub');
   answered();
   log('Connected');
@@ -255,14 +256,22 @@ async function check() {
 }
 setInterval(check, CHECK_MS);
 
+// One beep per outage, and none for a short gap. A connection that comes and
+// goes counts as one outage until it has held for a minute.
+let lostAt = 0, connectedAt = 0, lostBeeped = false;
 let reopening = false;
 async function reopen() {
   if (reopening) return;
   reopening = true;
   showLink('bad', 'Hub out of reach. Trying again…');
   log('Hub connection lost');
-  play(LOST);
+  lostAt = Date.now();
+  if (lostAt - connectedAt >= STEADY_MS) lostBeeped = false;
   while (!device.gatt.connected) {
+    if (!lostBeeped && Date.now() - lostAt >= LOST_MS) {
+      lostBeeped = true;
+      play(LOST);
+    }
     await new Promise(r => setTimeout(r, RETRY_MS));
     try { await open(); } catch (e) { log(reason(e)); device.gatt.disconnect(); }
   }
@@ -332,7 +341,6 @@ function draw() {
       saved.events.unshift({ type: CLEARED, tipup: e.tipup, at: Date.now() });
       save();
       ringing = ringing.filter(n => n !== e.tipup);
-      if (!ringing.length) clearInterval(repeat);
       draw();
     };
     li.append(done);
